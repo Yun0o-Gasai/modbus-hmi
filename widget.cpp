@@ -1,23 +1,81 @@
 #include "widget.h"
 #include "ui_widget.h"
 
+#include <QComboBox>
+#include <QTime>
+#include <QTextCursor>
+
+namespace {
+
+constexpr int kMaxRxBlocks     = 5000;   // 接收区最多保留多少行
+constexpr int kMaxLogBlocks    = 2000;   // 日志区最多保留多少行
+constexpr int kFlushIntervalMs = 50;     // readyRead 合并刷新的间隔
+constexpr int kMaxDisplayBytes = 8192;   // 单批超过这个字节数只显示前面一段
+
+// 从 QComboBox 的 userData 取枚举值。搭配 addItem(text, value) 使用：
+// 显示文本随便改，取值永远正确，不会因为 .ui 里改了个字就静默走错分支。
 template <typename E>
-static E currentEnum(const QComboBox *cb)
+E comboEnum(const QComboBox *cb)
 {
     return static_cast<E>(cb->currentData().toInt());
 }
+
+void fillCombo(QComboBox *cb, const QList<QPair<QString, int>> &items, int defaultIndex)
+{
+    cb->clear();
+    for (const auto &it : items)
+        cb->addItem(it.first, it.second);
+    if (defaultIndex >= 0 && defaultIndex < cb->count())
+        cb->setCurrentIndex(defaultIndex);
+}
+
+// 单个十六进制字符 → 0..15，非法返回 -1。
+// 自己写而不是用 std::isxdigit：后者要求参数能放进 unsigned char，
+// 中文/全角字符会越界，属于未定义行为。
+int hexValue(QChar c)
+{
+    const ushort u = c.unicode();
+    if (u >= '0' && u <= '9') return u - '0';
+    if (u >= 'a' && u <= 'f') return u - 'a' + 10;
+    if (u >= 'A' && u <= 'F') return u - 'A' + 10;
+    return -1;
+}
+
+// 统一「往文本框追加一行」的语义：
+//   1) 先 moveCursor(End)：清掉用户的选区，否则插入会替换掉选中的内容；
+//   2) QPlainTextEdit::moveCursor 内部会 ensureCursorVisible，视图自动跟到底；
+//   3) 换行显式补上，避免所有记录挤成一行。
+void appendLine(QPlainTextEdit *edit, const QString &line)
+{
+    edit->moveCursor(QTextCursor::End);
+    edit->insertPlainText(line + QLatin1Char('\n'));
+}
+
+} // namespace
+
+
 
 Widget::Widget(QWidget *parent)
     : QWidget(parent)
     , ui(new Ui::Widget)
 {
     ui->setupUi(this);
-    ui->recvEdit->setMaximumBlockCount(5000);
+
+    initConbos();
+
+    serial       = new QSerialPort(this);
+    m_flashTimer = new QTimer(this);
+    m_flashTimer->setSingleShot(true);
+    m_flashTimer->setInterval(kFlushIntervalMs);
+
+    ui->recvEdit->setMaximumBlockCount(kMaxRxBlocks);
     ui->recvEdit->setUndoRedoEnabled(false);
+    ui->logEdit->setMaximumBlockCount(kMaxLogBlocks);
+    ui->logEdit->setUndoRedoEnabled(false);
+
     updateSerial();
     updateCounters();
-    serial = new QSerialPort(this);
-    m_flashTimer = new QTimer(this);
+
     connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
     connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
     connect(serial,&QSerialPort::errorOccurred,this,[this](QSerialPort::SerialPortError e){
@@ -40,45 +98,15 @@ Widget::~Widget()
     delete ui;
 }
 
-QString Widget::toHexString(const QByteArray &data)
-{
-    static const char kHex[]="0123456789ABCDEF";
-    QString s;
-    s.reserve(data.size()*3);
-    for(int i=0;i<data.size();i++){
-        const quint8 b=static_cast<quint8>(data.at(i));
-        s.append(QLatin1Char(kHex[b>>4]));
-        s.append(QLatin1Char(kHex[b&0x0F]));
-        s.append(QLatin1Char(' '));
-    }
-    return s;
 
-}
 
-bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
-{
-    out.clear();
-    static const QRegularExpression junk(QStringLiteral("[\\s,]"));
-    QString t = text;
-    t.remove(junk);
-    t.remove(QStringLiteral("0x"),Qt::CaseInsensitive);
-    if(t.isEmpty()){
-        err = QStringLiteral("内容为空"); return false;
-    }
-    if(t.size()%2!=0){
-        err = QStringLiteral("字符数为奇数，无法两两配对"); return false;
-    }
-    for(int i=0;i<t.size();i+=2){
-        bool ok=false;
-        const int v = t.mid(i,2).toInt(&ok,16);
-        if(!ok){
-            err = QStringLiteral("非法十六进制：%1").arg(t.mid(i, 2)); return false;
-        }
-        out.append(static_cast<char>(v));
-    }
-    return true;
-}
 
+
+
+/*
+ * 给每个Cb设置第二个参数，userData（真实枚举值），
+ * 这样 on_openBt_clicked 里再也不用 if (text == "1.5") 这种字符串比较。
+ */
 void Widget::initConbos()
 {
     struct Item {const char *text;int value;};
@@ -107,11 +135,14 @@ void Widget::initConbos()
         ui->checkCb->addItem(QString::fromLatin1(p.text), p.value);
 }
 
+/*
+ * 进行操作时，改变按钮状态，lable颜色，
+ */
 void Widget::setConnectedUi(bool on)
 {
     ui->openBt->setEnabled(!on);
 
-    ui->closeDb->setEnabled(on);
+    ui->closeBt->setEnabled(on);
 
     ui->seialCb->setEnabled(!on);
     ui->baundrateCb->setEnabled(!on);
@@ -120,27 +151,71 @@ void Widget::setConnectedUi(bool on)
     ui->checkCb->setEnabled(!on);
 
     ui->sendBt->setEnabled(on);
+
+    // 状态灯的位置：W5 把这里换成彩色圆点（未连接/在线/故障）
+    ui->statLable->setStyleSheet(on ? QStringLiteral("color:#1a7f37")
+                                    : QStringLiteral("color:#888"));
 }
 
+
+/*
+ *在lable显示收发状况
+ */
 void Widget::updateCounters()
 {
     ui->statLable->setText(
-        QStringLiteral("RX: %1 字节 / %2 次    TX: %3 字节")
-            .arg(m_rsBytes)     // %1 填入接收总字节数
-            .arg(m_rxchunks)    // %2 填入接收总包数
-            .arg(m_txBytes)     // %3 填入发送总字节数
-        );
+        QStringLiteral("RX %1 B / %2 批 / %3 次刷新   |   TX %4 B / %5 帧")
+            .arg(m_rsBytes).arg(m_rxchunks).arg(m_frames)
+            .arg(m_txBytes).arg(m_txFrames));
 }
 
+/*
+ * 日志显示进行了什么操作
+ */
+void Widget::appendLog(const QString &text)
+{
+    // ui->logEdit->insertPlainText(text);
+    const QString ts = QTime::currentTime().toString(QStringLiteral("MM-dd HH:mm:ss"));
+    appendLine(ui->logEdit, QStringLiteral("[%1] %2").arg(ts, text));
+}
+
+/*
+ * 优化seialeCb的显示
+ */
 void Widget::updateSerial()
 {
+    const QString keep = ui->seialCb->currentText();
+
     ui->seialCb->clear();
     const auto infos = QSerialPortInfo::availablePorts();
-    for(const QSerialPortInfo& info:infos){
-        ui->seialCb->addItem(info.portName());
+    for (const QSerialPortInfo &info : infos) {
+        // userData 放描述，方便区分插了两个 CH340 的情况（设备管理器里都叫 COM3/COM4）
+        const QString desc = info.description().isEmpty()
+                                 ? info.portName()
+                                 : info.portName() + QStringLiteral(" - ") + info.description();
+        ui->seialCb->addItem(info.portName(), desc);
+        ui->seialCb->setItemData(ui->seialCb->count() - 1, desc, Qt::ToolTipRole);
     }
+
+    if (ui->seialCb->count() == 0) {
+        appendLog(QStringLiteral("未检测到串口，检查 USB 转串口驱动或点\"刷新\""));
+        return;
+    }
+
+    // 刷新后尽量保留用户原来的选择，不要跳回第一项
+    const int idx = ui->seialCb->findText(keep);
+    if (idx >= 0)
+        ui->seialCb->setCurrentIndex(idx);
+
+    appendLog(QStringLiteral("发现 %1 个串口").arg(infos.size()));
 }
 
+/*
+ * 串口发数据的速度可能非常快（比如 115200 波特率下，一秒钟几千上万字节），
+ * 如果每次 readyRead 触发都去操作 UI，界面直接卡死，
+ * 把当前底层串口缓冲区里的数据一次性全部读出来，存入 chunk，交由flash处理显示部分
+ * 记录接收的总字节数（m_rsBytes）和接收的块数（m_rxchunks）。
+ */
 void Widget::readData()
 {
     const QByteArray chunk = serial->readAll();
@@ -150,83 +225,104 @@ void Widget::readData()
     m_rsBytes+=chunk.size();
     m_rxchunks++;
     m_buffer.append(chunk);
-    updateCounters();
     if(!m_flashTimer->isActive()){
-        m_flashTimer->start(50);
+        m_flashTimer->start();
     }
+    updateCounters();
 }
 
+/*
+ * 按照选项设置，打开串口
+ */
 void Widget::on_openBt_clicked()
 {
+    if (ui->seialCb->count() == 0) {
+        appendLog(QStringLiteral("没有可选串口"));
+        return;
+    }
+    if (serial->isOpen())
+        return;   // 双保险；正常路径下按钮已禁用
+
     serial->setPortName(ui->seialCb->currentText());
-
-    // serial->setBaudRate(ui->baundrateCb->currentText().toInt());
-
-    // int dataBits = ui->dataCb->currentText().toInt();
-    // if (dataBits == 5) serial->setDataBits(QSerialPort::Data5);
-    // else if (dataBits == 6) serial->setDataBits(QSerialPort::Data6);
-    // else if (dataBits == 7) serial->setDataBits(QSerialPort::Data7);
-    // else serial->setDataBits(QSerialPort::Data8); // 默认 8
-
-    // QString stopBits = ui->stopCb->currentText();
-    // if (stopBits == "1") serial->setStopBits(QSerialPort::OneStop);
-    // else if (stopBits == "1.5") serial->setStopBits(QSerialPort::OneAndHalfStop);
-    // else if (stopBits == "2") serial->setStopBits(QSerialPort::TwoStop);
-
-    // QString checkBits = ui->checkCb->currentText();
-    // if (checkBits == "none" ) serial->setParity(QSerialPort::NoParity);
-    // else if (checkBits == "odd" ) serial->setParity(QSerialPort::OddParity);
-    // else if (checkBits == "even" ) serial->setParity(QSerialPort::EvenParity);
-
-    // 优雅地读取并设置 波特率、数据位、停止位、校验位
-    serial->setBaudRate(currentEnum<QSerialPort::BaudRate>(ui->baundrateCb));
-    serial->setDataBits(currentEnum<QSerialPort::DataBits>(ui->dataCb));
-    serial->setStopBits(currentEnum<QSerialPort::StopBits>(ui->stopCb));
-    serial->setParity  (currentEnum<QSerialPort::Parity>  (ui->checkCb));
-
-    if (serial->open(QIODevice::ReadWrite)) {
-        // QMessageBox::information(this,"成功","打开成功");
-        ui->recvEdit->insertPlainText("设备已打开\n");
-        setConnectedUi(true);
+    serial->setBaudRate(comboEnum<QSerialPort::BaudRate>(ui->baundrateCb));
+    serial->setDataBits(comboEnum<QSerialPort::DataBits>(ui->dataCb));
+    serial->setStopBits(comboEnum<QSerialPort::StopBits>(ui->stopCb));
+    serial->setParity  (comboEnum<QSerialPort::Parity>  (ui->checkCb));
+    serial->setFlowControl(QSerialPort::NoFlowControl);
+    // 参数必须在 open() 之前设好；open 之后再改波特率对本连接无效
+    if (!serial->open(QIODevice::ReadWrite)) {
+        appendLog(QStringLiteral("打开 %1 失败：%2")
+                      .arg(serial->portName(), serial->errorString()));
+        return;   // 失败只写日志，不弹模态框（每次打开都弹窗，调试时会崩溃）
     }
-    else{
-        QMessageBox::warning(this, "错误", "串口打开失败，可能被其他程序占用！");
-    }
+    setConnectedUi(true);
+    appendLog(QStringLiteral("已打开 %1：%2 %3%4 stop%5")
+                  .arg(serial->portName())
+                  .arg(ui->baundrateCb->currentText())
+                  .arg(ui->dataCb->currentText())
+                  .arg(ui->checkCb->currentText().left(1))   // N / O / E
+                  .arg(ui->stopCb->currentText()));
 }
 
-void Widget::on_closeDb_clicked()
+
+/*
+ * 关闭串口
+ */
+void Widget::on_closeBt_clicked()
 {
     if(serial->isOpen()){
         ui->recvEdit->insertPlainText("设备已关闭\n");
         serial->close();
-        // setConnectedUi(false);
     }
     setConnectedUi(false);
 }
 
+/*
+ * 发送消息，记录发送字节数，帧数
+ */
 void Widget::on_sendBt_clicked()
 {
     if(!serial->isOpen()){
-        QMessageBox::warning(this,"错误","串口未打开");
+        // QMessageBox::warning(this,"错误","串口未打开");
+        appendLog(QStringLiteral("发送失败：串口未打开"));
         return;
     }
-    QString sendData=ui->sendEdit->text();
-    QByteArray rawByte;
-    QString errMsg;
-    if(parseHex(sendData,rawByte,errMsg)){
-        // serial->write(rawByte);
-        qint64 bytesWritten = serial->write(rawByte);
-
-        if (bytesWritten > 0) {
-            m_txBytes += bytesWritten; // 只累加真正发送出去的字节数
-            updateCounters();          // 刷新标签
+    const QString raw = ui->sendEdit->text();
+    if (raw.isEmpty()) {
+        appendLog(QStringLiteral("发送内容为空"));
+        return;
+    }
+    QByteArray payload;
+    if (ui->hexSendCk->isChecked()) {
+        QString err;
+        if (!parseHex(raw, payload, err)) {
+            appendLog(QStringLiteral("HEX 解析失败：%1").arg(err));
+            return;      // 解析失败一个字节都不发，绝不发半截数据
         }
+    } else {
+        payload = raw.toUtf8();
+        // 文本模式提醒：QPlainTextEdit 敲的换行是 '\n'，多数工业协议要 "\r\n"。
+        // W2 做 Modbus 时全是 HEX 发送，这里不用纠结，留个注释备查。
     }
-    else{
-        QMessageBox::warning(this, "格式错误", errMsg);
+
+    const qint64 written = serial->write(payload);   // 返回实际进入发送缓冲的字节数
+    if (written < 0) {
+        appendLog(QStringLiteral("写入失败：%1").arg(serial->errorString()));
+        return;
     }
+    if (written != payload.size())
+        appendLog(QStringLiteral("只写入了 %1/%2 字节（发送缓冲满？）").arg(written).arg(payload.size()));
+
+    m_txBytes  += static_cast<quint64>(written);
+    m_txFrames += 1;
+    updateCounters();
+
+    appendLog(QStringLiteral("TX %1 B | %2").arg(written).arg(toHexString(payload)));
 }
 
+/*
+ * 定时器到时，处理存入buff的信息
+ */
 void Widget::flashed()
 {
     if(m_buffer.isEmpty()){
@@ -239,9 +335,102 @@ void Widget::flashed()
     ui->recvEdit->insertPlainText(toHexString(data) + QLatin1Char('\n'));
 }
 
+/*
+ * 清空收发栏
+ */
 void Widget::on_clearBt_clicked()
 {
     ui->recvEdit->clear();
     ui->sendEdit->clear();
 }
 
+/*
+ * 刷新串口
+ */
+void Widget::on_refreshBt_clicked()
+{
+    updateSerial();
+}
+
+//---------------------------------------------------纯函数------------------
+
+/*
+ * 接收数据
+ *
+ * 将接收到的数据格式化
+ */
+QString Widget::toHexString(const QByteArray &data)
+{
+    static const char kHex[]="0123456789ABCDEF";
+    QString s;
+    s.reserve(data.size()*3);
+    for(int i=0;i<data.size();i++){
+        // 必须转 quint8！char 在 MSVC 下是有符号的，0x80 以上右移会补 1，
+        // 算出来的索引直接越界
+        const quint8 b=static_cast<quint8>(data.at(i));
+        s.append(QLatin1Char(kHex[b>>4]));
+        s.append(QLatin1Char(kHex[b&0x0F]));
+        s.append(QLatin1Char(' '));
+    }
+    return s;
+}
+
+
+/*
+ *发送数据
+ *
+ *传入输入框文本，过滤分隔符‘0x’前缀，收集0-15的半字节，
+ *报错指出"第几个字符错了"，
+ *过滤后无内容可发或有效字符为奇数，在err中填写提醒，
+ *最后，两两合并成字节。
+ */
+bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
+{
+
+    out.clear();
+    err.clear();
+
+    // 第一遍：过滤分隔符、'0x' 前缀，收集 0..15 的半字节
+    QByteArray nibbles;
+    nibbles.reserve(text.size());
+
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+
+        if (c.isSpace() || c == QLatin1Char(','))
+            continue;                          // 空格 / 换行 / 制表 / 逗号都当分隔符
+
+        if (c == QLatin1Char('0') && i + 1 < text.size()
+            && (text.at(i + 1) == QLatin1Char('x') || text.at(i + 1) == QLatin1Char('X'))) {
+            ++i;                               // 跳过 'x'，兼容 "0x01 0x03"
+            continue;
+        }
+
+        const int v = hexValue(c);
+        if (v < 0) {
+            // 报错必须指出"第几个字符错了"，只说"格式错误"用户根本没法改
+            err = QStringLiteral("第 %1 个字符 '%2' 不是十六进制").arg(i + 1).arg(c);
+            return false;
+        }
+        nibbles.append(static_cast<char>(v));
+    }
+
+    if (nibbles.isEmpty()) {
+        err = QStringLiteral("没有可发送的十六进制内容");
+        return false;
+    }
+    if (nibbles.size() % 2 != 0) {
+        err = QStringLiteral("有效字符数 %1 为奇数，十六进制必须两两成对").arg(nibbles.size());
+        return false;
+    }
+
+    // 第二遍：两两合并成字节
+    out.reserve(nibbles.size() / 2);
+    for (qsizetype i = 0; i < nibbles.size(); i += 2) {
+        const int hi = static_cast<quint8>(nibbles.at(i));
+        const int lo = static_cast<quint8>(nibbles.at(i + 1));
+        out.append(static_cast<char>((hi << 4) | lo));
+    }
+    return true;
+
+}
