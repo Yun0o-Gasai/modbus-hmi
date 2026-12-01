@@ -1,0 +1,36 @@
+# ============ Qt / qmake 构建产物 ============
+build/
+build-*/
+debug/
+release/
+*.pro.user
+*.pro.user.*
+.qmake.stash
+Makefile
+Makefile.*
+object_script.*
+*.o
+*.obj
+*.exe
+*.dll
+
+# 下面这些是 uic / moc / rcc 自动生成的，绝对不能提交
+ui_*.h
+moc_*.cpp
+moc_*.h
+moc_predefs.h
+qrc_*.cpp
+*.moc
+
+# ============ Qt Creator 本地配置 ============
+.qtcreator/
+CMakeLists.txt.user*
+
+# ============ 编辑器 / 系统 ============
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# ============ 其他 ============
+*.log
