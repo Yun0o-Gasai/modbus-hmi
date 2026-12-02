@@ -64,5 +64,10 @@ private:
     // 纯函数、不碰 UI：将来写单元测试直接调这两个
     static QString toHexString(const QByteArray &data);
     static bool parseHex(const QString &text,QByteArray &out,QString &err);
+
+
+    //测试crc校验
+    bool runCrcSelfTest();
+    QByteArray buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount);
 };
 #endif // WIDGET_H

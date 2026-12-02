@@ -1,6 +1,9 @@
 #include "widget.h"
 #include "ui_widget.h"
 
+#include "crc16.h"
+#include <QDebug>
+
 #include <QComboBox>
 #include <QTime>
 #include <QTextCursor>
@@ -76,6 +79,8 @@ Widget::Widget(QWidget *parent)
     updateSerial();
     updateCounters();
 
+    runCrcSelfTest();
+
     connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
     connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
     connect(serial,&QSerialPort::errorOccurred,this,[this](QSerialPort::SerialPortError e){
@@ -105,7 +110,7 @@ Widget::~Widget()
 
 /*
  * 给每个Cb设置第二个参数，userData（真实枚举值），
- * 这样 on_openBt_clicked 里再也不用 if (text == "1.5") 这种字符串比较。
+ * 这样 on_openBt_clicked 里再也不用与文本这种字符串比较。
  */
 void Widget::initConbos()
 {
@@ -433,4 +438,77 @@ bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
     }
     return true;
 
+}
+//----------------------------------------------------------------crc测试----------------------------
+// 用已知正确的测试向量验证 CRC 实现。返回 true = 全部通过。
+// 这是"自检开关"的雏形（计划书 W6 要的东西），以后每次改动协议层都先跑它。
+bool Widget::runCrcSelfTest()
+{
+    struct Case { QByteArray frame; quint16 expect; const char *name; };
+    const Case cases[] = {
+                           {QByteArray::fromHex("010300000001"), 0x0A84, "01 03 00 00 00 01"},
+                           {QByteArray::fromHex("010300000002"), 0x0BC4, "01 03 00 00 00 02"},
+                           {QByteArray::fromHex("010600010003"), 0x0B98, "01 06 00 01 00 03"},
+                           {QByteArray::fromHex("00"),           0x40BF, "00"},
+                           {QByteArray::fromHex("FF"),           0x00FF, "FF"},
+                           };
+
+    auto hex4 = [](quint16 v) {
+        return QStringLiteral("0x%1")
+        .arg(QString::number(v, 16).toUpper().rightJustified(4, QLatin1Char('0')));
+    };//16进制，位数不够高位补零
+
+    bool allOk = true;
+    for (const Case &c : cases) {
+        const quint16 got = crc16Modbus(
+            reinterpret_cast<const quint8 *>(c.frame.constData()),
+            static_cast<int>(c.frame.size()));
+
+        if (got == c.expect) {
+            qDebug().noquote() << "[CRC] 通过" << c.name << "->" << hex4(got);
+        } else {
+            allOk = false;
+            qDebug().noquote() << "[CRC] 失败" << c.name
+                               << "期望" << hex4(c.expect) << "实际" << hex4(got);
+        }
+    }
+
+    // 组帧也要一起验：01 03 00 00 00 01 的完整帧必须是 01 03 00 00 00 01 84 0A
+    const QByteArray frame = buildReadHoldingFrame(0x01, 0x0000, 1);
+    const QByteArray expectFrame = QByteArray::fromHex("010300000001840A");
+    if (frame == expectFrame) {
+        qDebug().noquote() << "[CRC] 组帧通过 ->" << frame.toHex(' ').toUpper();
+    } else {
+        allOk = false;
+        qDebug().noquote() << "[CRC] 组帧失败 期望" << expectFrame.toHex(' ').toUpper()
+                           << "实际" << frame.toHex(' ').toUpper();
+    }
+
+    return allOk;
+}
+
+// 组一个"读保持寄存器(03)"请求帧
+QByteArray Widget::buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount)
+{
+    QByteArray f;
+    f.reserve(8);
+
+    f.append(static_cast<char>(slaveAddr));   // 从站地址
+    f.append(static_cast<char>(0x03));        // 功能码：读保持寄存器
+
+    // 协议里的数据字段一律"大端"：高字节在前
+    f.append(static_cast<char>((startAddr >> 8) & 0xFF));
+    f.append(static_cast<char>(startAddr & 0xFF));
+    f.append(static_cast<char>((regCount >> 8) & 0xFF));
+    f.append(static_cast<char>(regCount & 0xFF));
+
+    const quint16 crc = crc16Modbus(
+        reinterpret_cast<const quint8 *>(f.constData()), static_cast<int>(f.size()));
+
+
+    // 小端
+    f.append(static_cast<char>(crc & 0xFF));          // 低字节
+    f.append(static_cast<char>((crc >> 8) & 0xFF));   // 高字节
+
+    return f;
 }
