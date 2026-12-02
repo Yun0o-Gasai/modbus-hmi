@@ -2,6 +2,7 @@
 #include "ui_widget.h"
 
 #include "crc16.h"
+#include "modbus.h"
 #include <QDebug>
 
 #include <QComboBox>
@@ -80,6 +81,7 @@ Widget::Widget(QWidget *parent)
     updateCounters();
 
     runCrcSelfTest();
+    runModbusParseSelfTest();
 
     connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
     connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
@@ -488,27 +490,80 @@ bool Widget::runCrcSelfTest()
 }
 
 // 组一个"读保持寄存器(03)"请求帧
-QByteArray Widget::buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount)
+// QByteArray Widget::buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount)
+// {
+//     QByteArray f;
+//     f.reserve(8);
+
+//     f.append(static_cast<char>(slaveAddr));   // 从站地址
+//     f.append(static_cast<char>(0x03));        // 功能码：读保持寄存器
+
+//     // 协议里的数据字段一律"大端"：高字节在前
+//     f.append(static_cast<char>((startAddr >> 8) & 0xFF));
+//     f.append(static_cast<char>(startAddr & 0xFF));
+//     f.append(static_cast<char>((regCount >> 8) & 0xFF));
+//     f.append(static_cast<char>(regCount & 0xFF));
+
+//     const quint16 crc = crc16Modbus(
+//         reinterpret_cast<const quint8 *>(f.constData()), static_cast<int>(f.size()));
+
+
+//     // 小端
+//     f.append(static_cast<char>(crc & 0xFF));          // 低字节
+//     f.append(static_cast<char>((crc >> 8) & 0xFF));   // 高字节
+
+//     return f;
+// }
+
+bool Widget::runModbusParseSelfTest()
 {
-    QByteArray f;
-    f.reserve(8);
+    // "通过"的意思不是"这帧是好帧"，而是"解析器的行为符合预期"：
+    // 好帧 → 接受并取对数值；坏帧 → 被正确拦下。坏帧被接受才是真正的失败。
+    struct Case { const char *hex; bool expectOk; const char *desc; };
+    const Case cases[] = {
+                           {"010304000A0064DBDA", true,  "正常响应 2 个寄存器 {10, 100}"},
+                           {"01030200FA3807",     true,  "正常响应 1 个寄存器 {250}"},
+                           {"018302C0F1",         false, "异常响应：非法数据地址(0x02)"},
+                           {"01830180F0",         false, "异常响应：非法功能码(0x01)"},
+                           {"010306000A0064A21A", false, "字节数撒谎：说 6 实际 4"},
+                           {"010304000B0064DBDA", false, "数据被篡改 1 个 bit，CRC 应失败"},
+                           };
 
-    f.append(static_cast<char>(slaveAddr));   // 从站地址
-    f.append(static_cast<char>(0x03));        // 功能码：读保持寄存器
+    bool allOk = true;
 
-    // 协议里的数据字段一律"大端"：高字节在前
-    f.append(static_cast<char>((startAddr >> 8) & 0xFF));
-    f.append(static_cast<char>(startAddr & 0xFF));
-    f.append(static_cast<char>((regCount >> 8) & 0xFF));
-    f.append(static_cast<char>(regCount & 0xFF));
+    for (const Case &c : cases) {
+        const QByteArray frame = QByteArray::fromHex(QByteArray(c.hex));
+        const ModbusResult r = parseHoldingResponse(frame, 0x01);
 
-    const quint16 crc = crc16Modbus(
-        reinterpret_cast<const quint8 *>(f.constData()), static_cast<int>(f.size()));
+        if (r.ok == c.expectOk) {
+            QString extra;
+            if (r.ok) {
+                QStringList vals;
+                for (quint16 v : r.values)
+                    vals << QString::number(v);
+                extra = QStringLiteral("   值 = {%1}").arg(vals.join(QStringLiteral(", ")));
+            } else if (r.exceptionCode != 0) {
+                extra = QStringLiteral("   异常码 = 0x%1")
+                            .arg(QString::number(r.exceptionCode, 16).toUpper().rightJustified(2, QLatin1Char('0')));
+            } else {
+                extra = QStringLiteral("   已拦下: %1").arg(r.error);
+            }
+            qDebug().noquote() << "[MODBUS] 通过" << c.desc << extra;
+        } else {
+            allOk = false;
+            qDebug().noquote() << "[MODBUS] 失败" << c.desc
+                               << "期望 ok =" << c.expectOk << "实际 ok =" << r.ok
+                               << "原因:" << r.error;
+        }
+    }
 
+    // 额外核对数值：CRC 过了不代表数值拼对了（大端/小端拼错是最隐蔽的 bug，
+    // 校验和长度全都对，只有数值是错的，靠肉眼根本看不出来）
+    const ModbusResult r1 = parseHoldingResponse(QByteArray::fromHex("010304000A0064DBDA"), 0x01);
+    if (r1.values.size() != 2 || r1.values.at(0) != 10 || r1.values.at(1) != 100) {
+        allOk = false;
+        qDebug().noquote() << "[MODBUS] 失败 数值拼接错误，期望 {10, 100}";
+    }
 
-    // 小端
-    f.append(static_cast<char>(crc & 0xFF));          // 低字节
-    f.append(static_cast<char>((crc >> 8) & 0xFF));   // 高字节
-
-    return f;
+    return allOk;
 }

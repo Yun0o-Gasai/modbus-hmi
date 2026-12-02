@@ -68,6 +68,7 @@ private:
 
     //测试crc校验
     bool runCrcSelfTest();
-    QByteArray buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount);
+    bool runModbusParseSelfTest();
+    //QByteArray buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount);
 };
 #endif // WIDGET_H

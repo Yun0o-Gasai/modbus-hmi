@@ -10,6 +10,7 @@ std::uint16_t crc16Modbus(const std::uint8_t *data, int len)
             if(crc&0x0001){
                 crc>>=1;
                 crc^=0xA001;//多项式 0x8005（反射后 0xA001）
+                // crc^=0x8005;
             }
             else{
                 crc>>=1;

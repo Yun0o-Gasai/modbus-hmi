@@ -9,10 +9,12 @@ CONFIG += c++17
 SOURCES += \
     crc16.cpp \
     main.cpp \
+    modbus.cpp \
     widget.cpp
 
 HEADERS += \
     crc16.h \
+    modbus.h \
     widget.h
 
 FORMS += \
