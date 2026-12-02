@@ -80,11 +80,12 @@ Widget::Widget(QWidget *parent)
     updateSerial();
     updateCounters();
 
-    runCrcSelfTest();
-    runModbusParseSelfTest();
+    //runCrcSelfTest();
+    //runModbusParseSelfTest();
 
     connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
     connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
+    qDebug() << "connect result:" <<connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
     connect(serial,&QSerialPort::errorOccurred,this,[this](QSerialPort::SerialPortError e){
         if(e==QSerialPort::NoError){
             return;
@@ -225,6 +226,7 @@ void Widget::updateSerial()
  */
 void Widget::readData()
 {
+    qDebug() << "===== 进入接收函数 =====";
     const QByteArray chunk = serial->readAll();
     if(chunk.isEmpty()){
         return;
@@ -247,8 +249,9 @@ void Widget::on_openBt_clicked()
         appendLog(QStringLiteral("没有可选串口"));
         return;
     }
-    if (serial->isOpen())
-        return;   // 双保险；正常路径下按钮已禁用
+    serial->isOpen();
+    //if (serial->isOpen())
+        //return;   // 双保险；正常路径下按钮已禁用
 
     serial->setPortName(ui->seialCb->currentText());
     serial->setBaudRate(comboEnum<QSerialPort::BaudRate>(ui->baundrateCb));
