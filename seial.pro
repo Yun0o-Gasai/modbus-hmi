@@ -8,12 +8,14 @@ CONFIG += c++17
 
 SOURCES += \
     crc16.cpp \
+    framparser.cpp \
     main.cpp \
     modbus.cpp \
     widget.cpp
 
 HEADERS += \
     crc16.h \
+    framparser.h \
     modbus.h \
     widget.h
 

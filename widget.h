@@ -1,6 +1,8 @@
 #ifndef WIDGET_H
 #define WIDGET_H
 
+#include "framparser.h"
+
 #include <QWidget>
 #include <QSerialPortInfo>
 #include <QSerialPort>
@@ -36,6 +38,9 @@ private slots:
 
     void on_refreshBt_clicked();
 
+    void onFrameReceived(const QByteArray &frame);   // 收到一整帧
+    void onFrameTimeout();                           // 帧超时清残留
+
 private:
     Ui::Widget    *ui;
     QSerialPort   *serial;
@@ -48,6 +53,11 @@ private:
     quint64 m_txFrames  = 0;
 
     QByteArray m_buffer;            // readyRead 攒下来的原始字节
+
+    FramParser m_parser;            // 协议路：切帧（与 m_buffer 显示路完全独立）
+    QTimer     *m_frameTimeout = nullptr;
+
+    bool runFrameParserSelfTest();
 
 
 

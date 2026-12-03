@@ -1,6 +1,7 @@
 #include "widget.h"
 #include "ui_widget.h"
 
+
 #include "crc16.h"
 #include "modbus.h"
 #include <QDebug>
@@ -24,14 +25,6 @@ E comboEnum(const QComboBox *cb)
     return static_cast<E>(cb->currentData().toInt());
 }
 
-void fillCombo(QComboBox *cb, const QList<QPair<QString, int>> &items, int defaultIndex)
-{
-    cb->clear();
-    for (const auto &it : items)
-        cb->addItem(it.first, it.second);
-    if (defaultIndex >= 0 && defaultIndex < cb->count())
-        cb->setCurrentIndex(defaultIndex);
-}
 
 // 单个十六进制字符 → 0..15，非法返回 -1。
 // 自己写而不是用 std::isxdigit：后者要求参数能放进 unsigned char，
@@ -77,11 +70,17 @@ Widget::Widget(QWidget *parent)
     ui->logEdit->setMaximumBlockCount(kMaxLogBlocks);
     ui->logEdit->setUndoRedoEnabled(false);
 
+    m_frameTimeout = new QTimer(this);
+    m_frameTimeout->setSingleShot(true);
+    m_frameTimeout->setInterval(100);      // 100ms 没新字节 → 判定帧不完整
+    connect(m_frameTimeout, &QTimer::timeout, this, &Widget::onFrameTimeout);
+
     updateSerial();
     updateCounters();
 
     //runCrcSelfTest();
     //runModbusParseSelfTest();
+    runFrameParserSelfTest();
 
     connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
     connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
@@ -188,7 +187,7 @@ void Widget::appendLog(const QString &text)
 }
 
 /*
- * 优化seialeCb的显示
+ * seialeCb的显示
  */
 void Widget::updateSerial()
 {
@@ -226,7 +225,7 @@ void Widget::updateSerial()
  */
 void Widget::readData()
 {
-    qDebug() << "===== 进入接收函数 =====";
+   // qDebug() << "===== 进入接收函数 =====";
     const QByteArray chunk = serial->readAll();
     if(chunk.isEmpty()){
         return;
@@ -238,6 +237,15 @@ void Widget::readData()
         m_flashTimer->start();
     }
     updateCounters();
+    // —— 路 B：协议层。与上面的显示缓冲完全独立 ——
+    const QVector<QByteArray> frames = m_parser.feed(chunk);
+    for (const QByteArray &f : frames)
+        onFrameReceived(f);
+
+    if (m_parser.pendingBytes() > 0)
+        m_frameTimeout->start();   // 有残留就（重）启帧超时计时
+    else
+        m_frameTimeout->stop();
 }
 
 /*
@@ -249,9 +257,7 @@ void Widget::on_openBt_clicked()
         appendLog(QStringLiteral("没有可选串口"));
         return;
     }
-    serial->isOpen();
-    //if (serial->isOpen())
-        //return;   // 双保险；正常路径下按钮已禁用
+    //serial->isOpen();
 
     serial->setPortName(ui->seialCb->currentText());
     serial->setBaudRate(comboEnum<QSerialPort::BaudRate>(ui->baundrateCb));
@@ -345,6 +351,34 @@ void Widget::flashed()
     ui->recvEdit->insertPlainText(toHexString(data) + QLatin1Char('\n'));
 }
 
+// 收到一整帧：交给协议层解析
+void Widget::onFrameReceived(const QByteArray &frame)
+{
+    const ModbusResult r = parseHoldingResponse(frame, 0x01);   // 0x01 = 目标从站地址
+
+    if (r.ok) {
+        QStringList vals;
+        for (quint16 v : r.values)
+            vals << QString::number(v);
+        appendLog(QStringLiteral("RX 帧 %1 → 值 {%2}")
+                      .arg(toHexString(frame).trimmed(), vals.join(QStringLiteral(", "))));
+    } else {
+        appendLog(QStringLiteral("RX 帧 %1 → 拒绝：%2")
+                      .arg(toHexString(frame).trimmed(), r.error));
+    }
+}
+
+// 缓冲里有残帧，且长时间没有新字节 → 这帧不会来了，清掉
+void Widget::onFrameTimeout()
+{
+    if (m_parser.pendingBytes() == 0)
+        return;
+    appendLog(QStringLiteral("帧超时：丢弃 %1 字节残留 [%2]")
+                  .arg(m_parser.pendingBytes())
+                  .arg(toHexString(m_parser.pendingData()).trimmed()));
+    m_parser.reset();
+}
+
 /*
  * 清空收发栏
  */
@@ -365,9 +399,8 @@ void Widget::on_refreshBt_clicked()
 //---------------------------------------------------纯函数------------------
 
 /*
- * 接收数据
  *
- * 将接收到的数据格式化
+ * 将数据格式化显示
  */
 QString Widget::toHexString(const QByteArray &data)
 {
@@ -408,7 +441,7 @@ bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
         const QChar c = text.at(i);
 
         if (c.isSpace() || c == QLatin1Char(','))
-            continue;                          // 空格 / 换行 / 制表 / 逗号都当分隔符
+            continue;// 空格 / 换行 / 制表 /               逗号都当分隔符
 
         if (c == QLatin1Char('0') && i + 1 < text.size()
             && (text.at(i + 1) == QLatin1Char('x') || text.at(i + 1) == QLatin1Char('X'))) {
@@ -444,7 +477,7 @@ bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
     return true;
 
 }
-//----------------------------------------------------------------crc测试----------------------------
+//----------------------------------------------------------------测试----------------------------
 // 用已知正确的测试向量验证 CRC 实现。返回 true = 全部通过。
 // 这是"自检开关"的雏形（计划书 W6 要的东西），以后每次改动协议层都先跑它。
 bool Widget::runCrcSelfTest()
@@ -568,5 +601,51 @@ bool Widget::runModbusParseSelfTest()
         qDebug().noquote() << "[MODBUS] 失败 数值拼接错误，期望 {10, 100}";
     }
 
+    return allOk;
+}
+
+
+// 四项自检：证明半包/粘包/垃圾字节都能正确处理
+bool Widget::runFrameParserSelfTest()
+{
+    const QByteArray f1 = QByteArray::fromHex("010304000A0064DBDA");  // 正常响应
+    const QByteArray f2 = QByteArray::fromHex("018302C0F1");          // 异常响应
+    bool allOk = true;
+
+    // 1) 逐字节喂：最恶劣的半包
+    {
+        FramParser p;
+        QVector<QByteArray> got;
+        for (char c : f1)
+            got += p.feed(QByteArray(1, c));
+        const bool pass = (got.size() == 1 && got.at(0) == f1 && p.pendingBytes() == 0);
+        qDebug().noquote() << "[PARSER] 逐字节喂 1 帧:" << (pass ? "通过" : "失败");
+        allOk = allOk && pass;
+    }
+    // 2) 粘包：两帧一起给
+    {
+        FramParser p;
+        const auto got = p.feed(f1 + f2);
+        const bool pass = (got.size() == 2 && got.at(0) == f1 && got.at(1) == f2);
+        qDebug().noquote() << "[PARSER] 粘包 2 帧:" << (pass ? "通过" : "失败");
+        allOk = allOk && pass;
+    }
+    // 3) 前面有垃圾字节，要能自己找到帧头
+    {
+        FramParser p;
+        const auto got = p.feed(QByteArray::fromHex("FF00AA") + f1);
+        const bool pass = (got.size() == 1 && got.at(0) == f1);
+        qDebug().noquote() << "[PARSER] 垃圾前缀后找帧:" << (pass ? "通过" : "失败");
+        allOk = allOk && pass;
+    }
+    // 4) 只给半个帧：不许吐帧，残留字节要留着
+    {
+        FramParser p;
+        const auto got = p.feed(f1.left(5));
+        const bool pass = (got.isEmpty() && p.pendingBytes() == 5);
+        qDebug().noquote() << "[PARSER] 半包不吐帧:" << (pass ? "通过" : "失败")
+                           << " 残留 =" << p.pendingBytes();
+        allOk = allOk && pass;
+    }
     return allOk;
 }
