@@ -17,6 +17,7 @@ constexpr int kMaxLogBlocks    = 2000;   // 日志区最多保留多少行
 constexpr int kFlushIntervalMs = 50;     // readyRead 合并刷新的间隔
 constexpr int kMaxDisplayBytes = 8192;   // 单批超过这个字节数只显示前面一段
 
+
 // 从 QComboBox 的 userData 取枚举值。搭配 addItem(text, value) 使用：
 // 显示文本随便改，取值永远正确，不会因为 .ui 里改了个字就静默走错分支。
 template <typename E>
@@ -48,6 +49,14 @@ void appendLine(QPlainTextEdit *edit, const QString &line)
     edit->insertPlainText(line + QLatin1Char('\n'));
 }
 
+
+constexpr int    kSlaveAddr    = 0x01;   // 目标从站地址
+constexpr int    kStartAddr    = 0x0000; // 起始寄存器
+constexpr int    kRegCount     = 2;      // 一次读几个
+constexpr int    kMaxAttempts  = 3;      // 一轮最多尝试几次（含首发）
+constexpr int    kPollIntervalMs = 1000; // 轮询周期
+constexpr int    kRespTimeoutMs  = 300;  // 等响应超时
+
 } // namespace
 
 
@@ -74,6 +83,17 @@ Widget::Widget(QWidget *parent)
     m_frameTimeout->setSingleShot(true);
     m_frameTimeout->setInterval(100);      // 100ms 没新字节 → 判定帧不完整
     connect(m_frameTimeout, &QTimer::timeout, this, &Widget::onFrameTimeout);
+
+    m_pollTimer = new QTimer(this);
+    m_pollTimer->setInterval(kPollIntervalMs);
+    connect(m_pollTimer,&QTimer::timeout,this,&Widget::tick);
+
+    m_responseTimer = new QTimer(this);
+    m_responseTimer->setSingleShot(true);      // 只等一次
+    m_responseTimer->setInterval(300);
+    connect(m_responseTimer, &QTimer::timeout, this, &Widget::onResponseTimeout);
+
+
 
     updateSerial();
     updateCounters();
@@ -162,6 +182,8 @@ void Widget::setConnectedUi(bool on)
     // 状态灯的位置：W5 把这里换成彩色圆点（未连接/在线/故障）
     ui->statLable->setStyleSheet(on ? QStringLiteral("color:#1a7f37")
                                     : QStringLiteral("color:#888"));
+
+    ui->pollBt->setEnabled(on);
 }
 
 
@@ -172,7 +194,7 @@ void Widget::updateCounters()
 {
     ui->statLable->setText(
         QStringLiteral("RX %1 B / %2 批 / %3 次刷新   |   TX %4 B / %5 帧")
-            .arg(m_rsBytes).arg(m_rxchunks).arg(m_frames)
+            .arg(m_rsBytes).arg(m_rxchunks).arg(m_rxFrames)
             .arg(m_txBytes).arg(m_txFrames));
 }
 
@@ -182,7 +204,7 @@ void Widget::updateCounters()
 void Widget::appendLog(const QString &text)
 {
     // ui->logEdit->insertPlainText(text);
-    const QString ts = QTime::currentTime().toString(QStringLiteral("MM-dd HH:mm:ss"));
+    const QString ts = QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz"));
     appendLine(ui->logEdit, QStringLiteral("[%1] %2").arg(ts, text));
 }
 
@@ -246,6 +268,55 @@ void Widget::readData()
         m_frameTimeout->start();   // 有残留就（重）启帧超时计时
     else
         m_frameTimeout->stop();
+}
+
+void Widget::on_pollBt_clicked()
+{
+    if (m_polling)
+        startPolling();
+    else
+        stopPolling();
+}
+
+// 定时器到点：发一帧请求
+void Widget::tick()
+{
+    if (!m_polling || !serial->isOpen())
+        return;
+
+    // 上一轮还没结束，就不叠着发（Modbus 是半双工，总线上同一时刻只能有一个请求）
+    if (m_state == LinkState::Waiting) {
+        appendLog(QStringLiteral("#%1 上一轮还在等，本次跳过").arg(m_seq));
+        return;
+    }
+
+    ++m_seq;
+    m_attempt = 0;                     // 新一轮，尝试次数清零
+
+    m_pendingReq = buildReadHoldingFrame(0x01, 0x0000, kRegCount);
+    // serial->write(req);
+
+    // m_state = LinkState::Waiting;     // ← 记下"我开始等了"
+    // m_responseTimer->start();         // ← 安排 300ms 后叫我
+
+    // appendLog(QStringLiteral("发送 %1").arg(toHexString(req).trimmed()));
+    sendPending();                     // 交给"发送"函数，重发也用它
+}
+
+void Widget::onResponseTimeout()
+{
+    if (m_state != LinkState::Waiting)
+        return;                       // 不是在等，这个超时就是多余的
+
+    m_state = LinkState::Idle;        // 放弃等待
+    if (m_attempt < kMaxAttempts) {
+        appendLog(QStringLiteral("#%1 第 %2 次超时，重发").arg(m_seq).arg(m_attempt));
+        sendPending();                 // m_attempt 会 +1
+    } else {
+        ++m_timeouts;
+        appendLog(QStringLiteral("#%1 连续 %2 次无响应，本轮放弃（累计 %3 次）")
+                      .arg(m_seq).arg(kMaxAttempts).arg(m_timeouts));
+    }
 }
 
 /*
@@ -346,7 +417,7 @@ void Widget::flashed()
     }
     QByteArray data;
     data.swap(m_buffer);
-    m_frames++;
+    // m_frames++;
     ui->recvEdit->moveCursor(QTextCursor::End);
     ui->recvEdit->insertPlainText(toHexString(data) + QLatin1Char('\n'));
 }
@@ -354,14 +425,40 @@ void Widget::flashed()
 // 收到一整帧：交给协议层解析
 void Widget::onFrameReceived(const QByteArray &frame)
 {
-    const ModbusResult r = parseHoldingResponse(frame, 0x01);   // 0x01 = 目标从站地址
+    m_rxFrames++;
+    updateCounters();
+
+    // ---- 第一关：这帧是发给这个从站的吗？----
+    // 不是就忽略，绝不结束等待（RS485 总线上可能有别人的帧）
+    const quint8 addr = static_cast<quint8>(frame.at(0));
+    if (addr != kSlaveAddr) {
+        appendLog(QStringLiteral("收到 %1 号设备的帧，忽略：%2")
+                      .arg(addr).arg(toHexString(frame).trimmed()));
+        return;
+    }
+
+    // ---- 第二关：结构解析 ----
+    const ModbusResult r = parseHoldingResponse(frame, static_cast<quint8>(kSlaveAddr));
+
+    // CRC 已由解析器保证，但字节数等结构可能不符 → 也不是我要的答案
+    if (!r.ok && r.exceptionCode == 0) {
+        appendLog(QStringLiteral("丢弃结构非法的帧：%1").arg(r.error));
+        return;                                  // 不停止等待
+    }
+
+    m_responseTimer->stop();                     // ★ 结束等待
+    m_state = LinkState::Idle;
+
 
     if (r.ok) {
+        ++m_okCount;
         QStringList vals;
         for (quint16 v : r.values)
             vals << QString::number(v);
-        appendLog(QStringLiteral("RX 帧 %1 → 值 {%2}")
-                      .arg(toHexString(frame).trimmed(), vals.join(QStringLiteral(", "))));
+        appendLog(QStringLiteral("#%1 成功 [%2] → 值 {%3}")
+                      .arg(m_seq)                // ★ 带上轮次号，方便对账
+                      .arg(toHexString(frame).trimmed())
+                      .arg(vals.join(QStringLiteral(", "))));
     } else {
         appendLog(QStringLiteral("RX 帧 %1 → 拒绝：%2")
                       .arg(toHexString(frame).trimmed(), r.error));
@@ -476,6 +573,62 @@ bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
     }
     return true;
 
+}
+
+void Widget::sendPending()
+{
+    if (m_state == LinkState::Waiting)
+        return ;                        // 不叠着发
+
+    ++m_attempt;
+
+    // 兜底：发送前把接收侧清空。
+    // 迟到的上一轮响应还躺在缓冲里，不清掉就会撞进这次新的等待窗口。
+    m_parser.reset();
+    serial->clear(QSerialPort::AllDirections);
+
+    serial->write(m_pendingReq);
+
+    m_state = LinkState::Waiting;
+    m_responseTimer->start();
+
+    appendLog(QStringLiteral("#%1 尝试 %2/%3 发送 %4")
+                  .arg(m_seq).arg(m_attempt).arg(kMaxAttempts)
+                  .arg(toHexString(m_pendingReq).trimmed()));
+}
+
+void Widget::stopPolling()
+{
+    if (!serial->isOpen()) {
+        appendLog(QStringLiteral("无法开始：串口未打开"));
+        return;
+    }
+
+    m_polling  = true;
+    m_okCount  = m_timeouts = m_exceptions = 0;   // 每轮统计从零开始
+    m_seq      = 0;
+
+    ui->pollBt->setText(QStringLiteral("停止轮询"));
+    appendLog(QStringLiteral("开始轮询"));
+
+    tick();                        // 立刻发第一帧
+    m_pollTimer->start();
+}
+
+void Widget::startPolling()
+{
+    m_polling = false;
+
+    m_pollTimer->stop();
+    m_responseTimer->stop();       // ★ 别让"在飞的超时"继续
+    m_state = LinkState::Idle;     // ★ 状态归零
+
+    m_parser.reset();              // ★ 残留字节清掉
+    serial->clear(QSerialPort::AllDirections);
+
+    ui->pollBt->setText(QStringLiteral("开始轮询"));
+    appendLog(QStringLiteral("已停止轮询：成功 %1，异常 %2，超时 %3")
+                  .arg(m_okCount).arg(m_exceptions).arg(m_timeouts));
 }
 //----------------------------------------------------------------测试----------------------------
 // 用已知正确的测试向量验证 CRC 实现。返回 true = 全部通过。
@@ -649,3 +802,5 @@ bool Widget::runFrameParserSelfTest()
     }
     return allOk;
 }
+
+
