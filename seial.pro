@@ -1,4 +1,4 @@
-QT += widgets serialport
+QT += widgets serialport charts
 
 CONFIG += c++17
 
@@ -11,12 +11,14 @@ SOURCES += \
     framparser.cpp \
     main.cpp \
     modbus.cpp \
+    modbusmaster.cpp \
     widget.cpp
 
 HEADERS += \
     crc16.h \
     framparser.h \
     modbus.h \
+    modbusmaster.h \
     widget.h
 
 FORMS += \

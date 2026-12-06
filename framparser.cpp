@@ -47,7 +47,7 @@ QVector<QByteArray> FramParser::feed(const QByteArray &chunk)
 
 int FramParser::expectedLenth() const
 {
-                                                                 //"地址+功能码"不全
+     //"地址+功能码"不全
     if(m_buffer.size()<2){
         return kNeedMoreData;
     }

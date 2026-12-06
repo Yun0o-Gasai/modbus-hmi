@@ -1,14 +1,20 @@
 #include "widget.h"
 #include "ui_widget.h"
 
-
 #include "crc16.h"
+#include "framparser.h"
 #include "modbus.h"
-#include <QDebug>
+#include "modbusmaster.h"
 
 #include <QComboBox>
-#include <QTime>
+#include <QDateTime>
+#include <QDebug>
+#include <QPlainTextEdit>
+#include <QSerialPortInfo>
+#include <QStringList>
 #include <QTextCursor>
+#include <QThread>
+#include <QTime>
 
 namespace {
 
@@ -16,6 +22,8 @@ constexpr int kMaxRxBlocks     = 5000;   // 接收区最多保留多少行
 constexpr int kMaxLogBlocks    = 2000;   // 日志区最多保留多少行
 constexpr int kFlushIntervalMs = 50;     // readyRead 合并刷新的间隔
 constexpr int kMaxDisplayBytes = 8192;   // 单批超过这个字节数只显示前面一段
+constexpr double kHumidityScale    = 10.0;   // 0x0000 → 0.1 %RH
+constexpr double kTemperatureScale = 10.0;   // 0x0001 → 0.1 ℃
 
 
 // 从 QComboBox 的 userData 取枚举值。搭配 addItem(text, value) 使用：
@@ -69,59 +77,76 @@ Widget::Widget(QWidget *parent)
 
     initConbos();
 
-    serial       = new QSerialPort(this);
+    // serial       = new QSerialPort(this);
     m_flashTimer = new QTimer(this);
     m_flashTimer->setSingleShot(true);
     m_flashTimer->setInterval(kFlushIntervalMs);
+    connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
 
     ui->recvEdit->setMaximumBlockCount(kMaxRxBlocks);
     ui->recvEdit->setUndoRedoEnabled(false);
     ui->logEdit->setMaximumBlockCount(kMaxLogBlocks);
     ui->logEdit->setUndoRedoEnabled(false);
 
-    m_frameTimeout = new QTimer(this);
-    m_frameTimeout->setSingleShot(true);
-    m_frameTimeout->setInterval(100);      // 100ms 没新字节 → 判定帧不完整
-    connect(m_frameTimeout, &QTimer::timeout, this, &Widget::onFrameTimeout);
+    // ================= 通信线程 =================
+    m_commThread = new QThread(this);
+    m_master     = new ModbusMaster;      // 不设 parent，否则不能 move
+    m_master->moveToThread(m_commThread);
 
-    m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(kPollIntervalMs);
-    connect(m_pollTimer,&QTimer::timeout,this,&Widget::tick);
+    connect(m_commThread, &QThread::started,  m_master, &ModbusMaster::init);
+    connect(m_commThread, &QThread::finished, m_master, &QObject::deleteLater);
 
-    m_responseTimer = new QTimer(this);
-    m_responseTimer->setSingleShot(true);      // 只等一次
-    m_responseTimer->setInterval(300);
-    connect(m_responseTimer, &QTimer::timeout, this, &Widget::onResponseTimeout);
+    // 主线程 → 子线程
+    connect(this, &Widget::requestOpen,         m_master, &ModbusMaster::openPort);
+    connect(this, &Widget::requestClose,        m_master, &ModbusMaster::closePort);
+    connect(this, &Widget::requestStartPolling, m_master, &ModbusMaster::startPolling);
+    connect(this, &Widget::requestStopPolling,  m_master, &ModbusMaster::stopPolling);
+    connect(this, &Widget::requestWrite,        m_master, &ModbusMaster::writeRaw);
 
+    // 子线程 → 主线程
+    connect(m_master, &ModbusMaster::logMessage,      this, &Widget::appendLog);
+    connect(m_master, &ModbusMaster::rawBytes,        this, &Widget::onRawBytes);
+    connect(m_master, &ModbusMaster::readingReady,    this, &Widget::onReading);
+    connect(m_master, &ModbusMaster::deviceException, this, &Widget::onDeviceException);
+    connect(m_master, &ModbusMaster::portError,       this, &Widget::onPortError);
+    connect(m_master, &ModbusMaster::portOpened,      this, &Widget::onPortOpened);
+    connect(m_master, &ModbusMaster::portClosed,      this, &Widget::onPortClosed);
+    connect(m_master, &ModbusMaster::statsChanged,    this, &Widget::onStats);
 
+    m_commThread->start();
+
+    // ================= 心跳：事件循环的心电图 =================
+    m_heartbeat = new QTimer(this);
+    m_heartbeat->setInterval(10);
+    connect(m_heartbeat, &QTimer::timeout, this, [this] {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_lastBeat > 0) {
+            const qint64 gap = now - m_lastBeat;
+            m_maxGap = qMax(m_maxGap, gap);
+            if (gap > 100)
+                qDebug() << "[心跳] 卡了" << gap << "ms，历史最大" << m_maxGap << "ms";
+        }
+        m_lastBeat = now;
+    });
+    m_heartbeat->start();
 
     updateSerial();
     updateCounters();
-
-    //runCrcSelfTest();
-    //runModbusParseSelfTest();
-    runFrameParserSelfTest();
-
-    connect(m_flashTimer,&QTimer::timeout,this,&Widget::flashed);
-    connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
-    qDebug() << "connect result:" <<connect(serial,&QSerialPort::readyRead,this,&Widget::readData);
-    connect(serial,&QSerialPort::errorOccurred,this,[this](QSerialPort::SerialPortError e){
-        if(e==QSerialPort::NoError){
-            return;
-        }
-        ui->recvEdit->insertPlainText(QStringLiteral("串口异常:%1").arg(serial->errorString()));
-        if(e==QSerialPort::ResourceError){
-            serial->close();
-            setConnectedUi(false);
-            ui->recvEdit->insertPlainText(QStringLiteral("设备已断开，等待从新打开"));
-        }
-
-    });
     setConnectedUi(false);
+
+    runCrcSelfTest();
+    runModbusParseSelfTest();
+    runFrameParserSelfTest();
 }
 
 Widget::~Widget()
 {
+    // 先让通信线程退出，再销毁界面。
+    // 否则线程还在跑、界面已经没了，回调里就会碰到野指针。
+    if (m_commThread) {
+        m_commThread->quit();
+        m_commThread->wait(3000);
+    }
     delete ui;
 }
 
@@ -193,9 +218,10 @@ void Widget::setConnectedUi(bool on)
 void Widget::updateCounters()
 {
     ui->statLable->setText(
-        QStringLiteral("RX %1 B / %2 批 / %3 次刷新   |   TX %4 B / %5 帧")
+        QStringLiteral("RX %1 B / %2 批 / 刷屏 %3   |   成功 %4  异常 %5  超时 %6   |   TX %7 B")
             .arg(m_rsBytes).arg(m_rxchunks).arg(m_rxFrames)
-            .arg(m_txBytes).arg(m_txFrames));
+            .arg(m_statOk).arg(m_statExc).arg(m_statTimeout)
+            .arg(m_txBytes));
 }
 
 /*
@@ -239,85 +265,26 @@ void Widget::updateSerial()
     appendLog(QStringLiteral("发现 %1 个串口").arg(infos.size()));
 }
 
-/*
- * 串口发数据的速度可能非常快（比如 115200 波特率下，一秒钟几千上万字节），
- * 如果每次 readyRead 触发都去操作 UI，界面直接卡死，
- * 把当前底层串口缓冲区里的数据一次性全部读出来，存入 chunk，交由flash处理显示部分
- * 记录接收的总字节数（m_rsBytes）和接收的块数（m_rxchunks）。
- */
-void Widget::readData()
-{
-   // qDebug() << "===== 进入接收函数 =====";
-    const QByteArray chunk = serial->readAll();
-    if(chunk.isEmpty()){
-        return;
-    }
-    m_rsBytes+=chunk.size();
-    m_rxchunks++;
-    m_buffer.append(chunk);
-    if(!m_flashTimer->isActive()){
-        m_flashTimer->start();
-    }
-    updateCounters();
-    // —— 路 B：协议层。与上面的显示缓冲完全独立 ——
-    const QVector<QByteArray> frames = m_parser.feed(chunk);
-    for (const QByteArray &f : frames)
-        onFrameReceived(f);
 
-    if (m_parser.pendingBytes() > 0)
-        m_frameTimeout->start();   // 有残留就（重）启帧超时计时
-    else
-        m_frameTimeout->stop();
-}
 
 void Widget::on_pollBt_clicked()
 {
-    if (m_polling)
-        startPolling();
-    else
-        stopPolling();
-}
-
-// 定时器到点：发一帧请求
-void Widget::tick()
-{
-    if (!m_polling || !serial->isOpen())
-        return;
-
-    // 上一轮还没结束，就不叠着发（Modbus 是半双工，总线上同一时刻只能有一个请求）
-    if (m_state == LinkState::Waiting) {
-        appendLog(QStringLiteral("#%1 上一轮还在等，本次跳过").arg(m_seq));
+    if (!m_portOpen) {
+        appendLog(QStringLiteral("无法开始轮询：串口未打开"));
         return;
     }
 
-    ++m_seq;
-    m_attempt = 0;                     // 新一轮，尝试次数清零
-
-    m_pendingReq = buildReadHoldingFrame(0x01, 0x0000, kRegCount);
-    // serial->write(req);
-
-    // m_state = LinkState::Waiting;     // ← 记下"我开始等了"
-    // m_responseTimer->start();         // ← 安排 300ms 后叫我
-
-    // appendLog(QStringLiteral("发送 %1").arg(toHexString(req).trimmed()));
-    sendPending();                     // 交给"发送"函数，重发也用它
-}
-
-void Widget::onResponseTimeout()
-{
-    if (m_state != LinkState::Waiting)
-        return;                       // 不是在等，这个超时就是多余的
-
-    m_state = LinkState::Idle;        // 放弃等待
-    if (m_attempt < kMaxAttempts) {
-        appendLog(QStringLiteral("#%1 第 %2 次超时，重发").arg(m_seq).arg(m_attempt));
-        sendPending();                 // m_attempt 会 +1
+    if (m_polling) {
+        m_polling = false;
+        emit requestStopPolling();
+        ui->pollBt->setText(QStringLiteral("开始轮询"));
     } else {
-        ++m_timeouts;
-        appendLog(QStringLiteral("#%1 连续 %2 次无响应，本轮放弃（累计 %3 次）")
-                      .arg(m_seq).arg(kMaxAttempts).arg(m_timeouts));
+        m_polling = true;
+        emit requestStartPolling();
+        ui->pollBt->setText(QStringLiteral("停止轮询"));
     }
 }
+
 
 /*
  * 按照选项设置，打开串口
@@ -328,27 +295,14 @@ void Widget::on_openBt_clicked()
         appendLog(QStringLiteral("没有可选串口"));
         return;
     }
-    //serial->isOpen();
+    if (m_portOpen)
+        return;
 
-    serial->setPortName(ui->seialCb->currentText());
-    serial->setBaudRate(comboEnum<QSerialPort::BaudRate>(ui->baundrateCb));
-    serial->setDataBits(comboEnum<QSerialPort::DataBits>(ui->dataCb));
-    serial->setStopBits(comboEnum<QSerialPort::StopBits>(ui->stopCb));
-    serial->setParity  (comboEnum<QSerialPort::Parity>  (ui->checkCb));
-    serial->setFlowControl(QSerialPort::NoFlowControl);
-    // 参数必须在 open() 之前设好；open 之后再改波特率对本连接无效
-    if (!serial->open(QIODevice::ReadWrite)) {
-        appendLog(QStringLiteral("打开 %1 失败：%2")
-                      .arg(serial->portName(), serial->errorString()));
-        return;   // 失败只写日志，不弹模态框（每次打开都弹窗，调试时会崩溃）
-    }
-    setConnectedUi(true);
-    appendLog(QStringLiteral("已打开 %1：%2 %3%4 stop%5")
-                  .arg(serial->portName())
-                  .arg(ui->baundrateCb->currentText())
-                  .arg(ui->dataCb->currentText())
-                  .arg(ui->checkCb->currentText().left(1))   // N / O / E
-                  .arg(ui->stopCb->currentText()));
+    emit requestOpen(ui->seialCb->currentText(),
+                     static_cast<int>(comboEnum<QSerialPort::BaudRate>(ui->baundrateCb)),
+                     static_cast<int>(comboEnum<QSerialPort::DataBits>(ui->dataCb)),
+                     static_cast<int>(comboEnum<QSerialPort::StopBits>(ui->stopCb)),
+                     static_cast<int>(comboEnum<QSerialPort::Parity>(ui->checkCb)));
 }
 
 
@@ -357,11 +311,8 @@ void Widget::on_openBt_clicked()
  */
 void Widget::on_closeBt_clicked()
 {
-    if(serial->isOpen()){
-        ui->recvEdit->insertPlainText("设备已关闭\n");
-        serial->close();
-    }
-    setConnectedUi(false);
+    emit requestStopPolling();
+    emit requestClose();
 }
 
 /*
@@ -369,42 +320,29 @@ void Widget::on_closeBt_clicked()
  */
 void Widget::on_sendBt_clicked()
 {
-    if(!serial->isOpen()){
-        // QMessageBox::warning(this,"错误","串口未打开");
+    if (!m_portOpen) {
         appendLog(QStringLiteral("发送失败：串口未打开"));
         return;
     }
+
     const QString raw = ui->sendEdit->text();
-    if (raw.isEmpty()) {
-        appendLog(QStringLiteral("发送内容为空"));
+    if (raw.isEmpty())
         return;
-    }
+
     QByteArray payload;
     if (ui->hexSendCk->isChecked()) {
         QString err;
         if (!parseHex(raw, payload, err)) {
             appendLog(QStringLiteral("HEX 解析失败：%1").arg(err));
-            return;      // 解析失败一个字节都不发，绝不发半截数据
+            return;
         }
     } else {
         payload = raw.toUtf8();
-        // 文本模式提醒：QPlainTextEdit 敲的换行是 '\n'，多数工业协议要 "\r\n"。
-        // W2 做 Modbus 时全是 HEX 发送，这里不用纠结，留个注释备查。
     }
 
-    const qint64 written = serial->write(payload);   // 返回实际进入发送缓冲的字节数
-    if (written < 0) {
-        appendLog(QStringLiteral("写入失败：%1").arg(serial->errorString()));
-        return;
-    }
-    if (written != payload.size())
-        appendLog(QStringLiteral("只写入了 %1/%2 字节（发送缓冲满？）").arg(written).arg(payload.size()));
-
-    m_txBytes  += static_cast<quint64>(written);
-    m_txFrames += 1;
+    m_txBytes += static_cast<quint64>(payload.size());
     updateCounters();
-
-    appendLog(QStringLiteral("TX %1 B | %2").arg(written).arg(toHexString(payload)));
+    emit requestWrite(payload);
 }
 
 /*
@@ -412,69 +350,79 @@ void Widget::on_sendBt_clicked()
  */
 void Widget::flashed()
 {
-    if(m_buffer.isEmpty()){
+    if (m_buffer.isEmpty())
         return;
-    }
+
     QByteArray data;
     data.swap(m_buffer);
-    // m_frames++;
-    ui->recvEdit->moveCursor(QTextCursor::End);
-    ui->recvEdit->insertPlainText(toHexString(data) + QLatin1Char('\n'));
-}
+    m_rxFrames += 1;
 
-// 收到一整帧：交给协议层解析
-void Widget::onFrameReceived(const QByteArray &frame)
-{
-    m_rxFrames++;
+    appendLine(ui->recvEdit, toHexString(data).trimmed());
     updateCounters();
-
-    // ---- 第一关：这帧是发给这个从站的吗？----
-    // 不是就忽略，绝不结束等待（RS485 总线上可能有别人的帧）
-    const quint8 addr = static_cast<quint8>(frame.at(0));
-    if (addr != kSlaveAddr) {
-        appendLog(QStringLiteral("收到 %1 号设备的帧，忽略：%2")
-                      .arg(addr).arg(toHexString(frame).trimmed()));
-        return;
-    }
-
-    // ---- 第二关：结构解析 ----
-    const ModbusResult r = parseHoldingResponse(frame, static_cast<quint8>(kSlaveAddr));
-
-    // CRC 已由解析器保证，但字节数等结构可能不符 → 也不是我要的答案
-    if (!r.ok && r.exceptionCode == 0) {
-        appendLog(QStringLiteral("丢弃结构非法的帧：%1").arg(r.error));
-        return;                                  // 不停止等待
-    }
-
-    m_responseTimer->stop();                     // ★ 结束等待
-    m_state = LinkState::Idle;
-
-
-    if (r.ok) {
-        ++m_okCount;
-        QStringList vals;
-        for (quint16 v : r.values)
-            vals << QString::number(v);
-        appendLog(QStringLiteral("#%1 成功 [%2] → 值 {%3}")
-                      .arg(m_seq)                // ★ 带上轮次号，方便对账
-                      .arg(toHexString(frame).trimmed())
-                      .arg(vals.join(QStringLiteral(", "))));
-    } else {
-        appendLog(QStringLiteral("RX 帧 %1 → 拒绝：%2")
-                      .arg(toHexString(frame).trimmed(), r.error));
-    }
 }
 
-// 缓冲里有残帧，且长时间没有新字节 → 这帧不会来了，清掉
-void Widget::onFrameTimeout()
+void Widget::onPortOpened(const QString &portName)
 {
-    if (m_parser.pendingBytes() == 0)
-        return;
-    appendLog(QStringLiteral("帧超时：丢弃 %1 字节残留 [%2]")
-                  .arg(m_parser.pendingBytes())
-                  .arg(toHexString(m_parser.pendingData()).trimmed()));
-    m_parser.reset();
+    m_portOpen = true;
+    setConnectedUi(true);
+    appendLog(QStringLiteral("已打开 %1").arg(portName));
 }
+
+void Widget::onPortClosed()
+{
+    m_portOpen = false;
+    m_polling  = false;
+    ui->pollBt->setText(QStringLiteral("开始轮询"));
+    setConnectedUi(false);
+    appendLog(QStringLiteral("串口已关闭"));
+}
+
+void Widget::onPortError(const QString &text)
+{
+    appendLog(QStringLiteral("打开失败：%1").arg(text));
+}
+
+void Widget::onRawBytes(const QByteArray &chunk)
+{
+    m_rsBytes  += static_cast<quint64>(chunk.size());
+    m_rxchunks += 1;
+    m_buffer.append(chunk);
+
+    if (!m_flashTimer->isActive())
+        m_flashTimer->start();
+
+    updateCounters();
+}
+
+void Widget::onReading(int reg0, int reg1)
+{
+    if (reg0 < 0)
+        return;
+
+    const double humidity = reg0 / kHumidityScale;
+    ui->humiLabel->setText(QStringLiteral("%1 %RH").arg(humidity, 0, 'f', 1));
+
+    if (reg1 >= 0) {
+        const double temperature = reg1 / kTemperatureScale;
+        ui->tempLabel->setText(QStringLiteral("%1 ℃").arg(temperature, 0, 'f', 1));
+    }
+}
+
+void Widget::onDeviceException(int code, const QString &text)
+{
+    appendLog(QStringLiteral("设备异常 0x%1：%2")
+                  .arg(QString::number(code, 16).toUpper().rightJustified(2, QLatin1Char('0')))
+                  .arg(text));
+}
+
+void Widget::onStats(quint64 ok, quint64 exceptions, quint64 timeouts)
+{
+    m_statOk      = ok;
+    m_statExc     = exceptions;
+    m_statTimeout = timeouts;
+    updateCounters();
+}
+
 
 /*
  * 清空收发栏
@@ -575,61 +523,8 @@ bool Widget::parseHex(const QString &text, QByteArray &out, QString &err)
 
 }
 
-void Widget::sendPending()
-{
-    if (m_state == LinkState::Waiting)
-        return ;                        // 不叠着发
 
-    ++m_attempt;
 
-    // 兜底：发送前把接收侧清空。
-    // 迟到的上一轮响应还躺在缓冲里，不清掉就会撞进这次新的等待窗口。
-    m_parser.reset();
-    serial->clear(QSerialPort::AllDirections);
-
-    serial->write(m_pendingReq);
-
-    m_state = LinkState::Waiting;
-    m_responseTimer->start();
-
-    appendLog(QStringLiteral("#%1 尝试 %2/%3 发送 %4")
-                  .arg(m_seq).arg(m_attempt).arg(kMaxAttempts)
-                  .arg(toHexString(m_pendingReq).trimmed()));
-}
-
-void Widget::stopPolling()
-{
-    if (!serial->isOpen()) {
-        appendLog(QStringLiteral("无法开始：串口未打开"));
-        return;
-    }
-
-    m_polling  = true;
-    m_okCount  = m_timeouts = m_exceptions = 0;   // 每轮统计从零开始
-    m_seq      = 0;
-
-    ui->pollBt->setText(QStringLiteral("停止轮询"));
-    appendLog(QStringLiteral("开始轮询"));
-
-    tick();                        // 立刻发第一帧
-    m_pollTimer->start();
-}
-
-void Widget::startPolling()
-{
-    m_polling = false;
-
-    m_pollTimer->stop();
-    m_responseTimer->stop();       // ★ 别让"在飞的超时"继续
-    m_state = LinkState::Idle;     // ★ 状态归零
-
-    m_parser.reset();              // ★ 残留字节清掉
-    serial->clear(QSerialPort::AllDirections);
-
-    ui->pollBt->setText(QStringLiteral("开始轮询"));
-    appendLog(QStringLiteral("已停止轮询：成功 %1，异常 %2，超时 %3")
-                  .arg(m_okCount).arg(m_exceptions).arg(m_timeouts));
-}
 //----------------------------------------------------------------测试----------------------------
 // 用已知正确的测试向量验证 CRC 实现。返回 true = 全部通过。
 // 这是"自检开关"的雏形（计划书 W6 要的东西），以后每次改动协议层都先跑它。
@@ -678,31 +573,6 @@ bool Widget::runCrcSelfTest()
     return allOk;
 }
 
-// 组一个"读保持寄存器(03)"请求帧
-// QByteArray Widget::buildReadHoldingFrame(quint8 slaveAddr, quint16 startAddr, quint16 regCount)
-// {
-//     QByteArray f;
-//     f.reserve(8);
-
-//     f.append(static_cast<char>(slaveAddr));   // 从站地址
-//     f.append(static_cast<char>(0x03));        // 功能码：读保持寄存器
-
-//     // 协议里的数据字段一律"大端"：高字节在前
-//     f.append(static_cast<char>((startAddr >> 8) & 0xFF));
-//     f.append(static_cast<char>(startAddr & 0xFF));
-//     f.append(static_cast<char>((regCount >> 8) & 0xFF));
-//     f.append(static_cast<char>(regCount & 0xFF));
-
-//     const quint16 crc = crc16Modbus(
-//         reinterpret_cast<const quint8 *>(f.constData()), static_cast<int>(f.size()));
-
-
-//     // 小端
-//     f.append(static_cast<char>(crc & 0xFF));          // 低字节
-//     f.append(static_cast<char>((crc >> 8) & 0xFF));   // 高字节
-
-//     return f;
-// }
 
 bool Widget::runModbusParseSelfTest()
 {
