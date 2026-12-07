@@ -1,6 +1,8 @@
 #include "widget.h"
 #include "ui_widget.h"
 
+#include "curvedialog.h"
+
 #include "crc16.h"
 #include "framparser.h"
 #include "modbus.h"
@@ -62,7 +64,6 @@ constexpr int    kSlaveAddr    = 0x01;   // 目标从站地址
 constexpr int    kStartAddr    = 0x0000; // 起始寄存器
 constexpr int    kRegCount     = 2;      // 一次读几个
 constexpr int    kMaxAttempts  = 3;      // 一轮最多尝试几次（含首发）
-constexpr int    kPollIntervalMs = 1000; // 轮询周期
 constexpr int    kRespTimeoutMs  = 300;  // 等响应超时
 
 } // namespace
@@ -88,6 +89,16 @@ Widget::Widget(QWidget *parent)
     ui->logEdit->setMaximumBlockCount(kMaxLogBlocks);
     ui->logEdit->setUndoRedoEnabled(false);
 
+    // 曲线单独节流：200ms 一个点（5Hz），与 10Hz 的采集解耦
+    m_chartTimer = new QTimer(this);
+    m_chartTimer->setInterval(200);
+    connect(m_chartTimer, &QTimer::timeout, this, [this] {
+        if (!m_curveDlg || !m_hasSample)
+            return;
+        m_curveDlg->appendPoint(m_lastTemp, m_lastHumi);
+    });
+    m_chartTimer->start();
+
     // ================= 通信线程 =================
     m_commThread = new QThread(this);
     m_master     = new ModbusMaster;      // 不设 parent，否则不能 move
@@ -112,6 +123,7 @@ Widget::Widget(QWidget *parent)
     connect(m_master, &ModbusMaster::portOpened,      this, &Widget::onPortOpened);
     connect(m_master, &ModbusMaster::portClosed,      this, &Widget::onPortClosed);
     connect(m_master, &ModbusMaster::statsChanged,    this, &Widget::onStats);
+    connect(m_master, &ModbusMaster::pollingChanged, this, &Widget::onPollingChanged);
 
     m_commThread->start();
 
@@ -128,7 +140,7 @@ Widget::Widget(QWidget *parent)
         }
         m_lastBeat = now;
     });
-    m_heartbeat->start();
+    // m_heartbeat->start();
 
     updateSerial();
     updateCounters();
@@ -278,13 +290,34 @@ void Widget::on_pollBt_clicked()
         m_polling = false;
         emit requestStopPolling();
         ui->pollBt->setText(QStringLiteral("开始轮询"));
+
+        m_heartbeat->stop();
+        qDebug() << "[心跳] 本次轮询主线程最大卡顿：" << m_maxGap << "ms";   // ★
     } else {
         m_polling = true;
+
+        m_maxGap   = 0;              // ★ 每次开始重新计量
+        m_lastBeat = 0;              // ★ 避免拿上次的时间戳算出一个巨大的 gap
+        m_heartbeat->start();        // ★
+
         emit requestStartPolling();
         ui->pollBt->setText(QStringLiteral("停止轮询"));
     }
 }
 
+void Widget::on_curveBt_clicked()
+{
+    // 已经开过就直接提到前面来，不重复创建
+    if (m_curveDlg) {
+        m_curveDlg->show();
+        m_curveDlg->raise();
+        m_curveDlg->activateWindow();
+        return;
+    }
+
+    m_curveDlg = new CurveDialog(this);
+    m_curveDlg->show();      // 非模态：主界面照常可以操作
+}
 
 /*
  * 按照选项设置，打开串口
@@ -402,10 +435,16 @@ void Widget::onReading(int reg0, int reg1)
     const double humidity = reg0 / kHumidityScale;
     ui->humiLabel->setText(QStringLiteral("%1 %RH").arg(humidity, 0, 'f', 1));
 
-    if (reg1 >= 0) {
-        const double temperature = reg1 / kTemperatureScale;
-        ui->tempLabel->setText(QStringLiteral("%1 ℃").arg(temperature, 0, 'f', 1));
-    }
+    if (reg1 < 0)
+        return;
+
+    const double temperature = reg1 / kTemperatureScale;
+    ui->tempLabel->setText(QStringLiteral("%1 ℃").arg(temperature, 0, 'f', 1));
+
+    // 只记下最新值，画图交给 m_chartTimer（5Hz）
+    m_lastTemp  = temperature;
+    m_lastHumi  = humidity;
+    m_hasSample = true;
 }
 
 void Widget::onDeviceException(int code, const QString &text)
@@ -421,6 +460,12 @@ void Widget::onStats(quint64 ok, quint64 exceptions, quint64 timeouts)
     m_statExc     = exceptions;
     m_statTimeout = timeouts;
     updateCounters();
+}
+
+void Widget::onPollingChanged(bool on)
+{
+    m_polling = on;
+    ui->pollBt->setText(on ? QStringLiteral("停止轮询") : QStringLiteral("开始轮询"));
 }
 
 
@@ -672,5 +717,8 @@ bool Widget::runFrameParserSelfTest()
     }
     return allOk;
 }
+
+
+
 
 

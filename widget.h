@@ -8,6 +8,7 @@
 #include <QSerialPort>
 #include <QString>
 #include <QTimer>
+#include <QPointer>
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -17,6 +18,7 @@ QT_END_NAMESPACE
 
 class QThread;
 class ModbusMaster;
+class CurveDialog;
 
 class Widget : public QWidget
 {
@@ -55,7 +57,10 @@ private slots:
     void onReading(int reg0, int reg1);
     void onDeviceException(int code, const QString &text);
     void onStats(quint64 ok, quint64 exceptions, quint64 timeouts);
+    void onPollingChanged(bool on);
 
+
+    void on_curveBt_clicked();
 
 private:
     Ui::Widget    *ui;
@@ -85,6 +90,13 @@ private:
     // QTimer *m_pollTimer = nullptr;
     bool    m_polling   = false;    // 只在"要不要继续发"这一个问题上用
     bool    m_portOpen = false;
+
+    QPointer<CurveDialog> m_curveDlg;   // 窗口关掉后自动变 nullptr
+
+    QTimer *m_chartTimer = nullptr;
+    double  m_lastTemp   = 0.0;
+    double  m_lastHumi   = 0.0;
+    bool    m_hasSample  = false;
 
 private:
     void updateSerial();            // 刷新串口列表

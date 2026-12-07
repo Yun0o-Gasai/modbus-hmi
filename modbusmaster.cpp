@@ -10,15 +10,28 @@ namespace {
 constexpr int kSlaveAddr      = 0x01;
 constexpr int kStartAddr      = 0x0000;
 constexpr int kRegCount       = 2;
-constexpr int kMaxAttempts    = 3;
-constexpr int kPollIntervalMs = 1000;
-constexpr int kRespTimeoutMs  = 300;
+// constexpr int kMaxAttempts    = 3;
+// constexpr int kPollIntervalMs = 1000;
+// constexpr int kRespTimeoutMs  = 300;
 constexpr int kFrameTimeoutMs = 100;
+
+constexpr int kPollIntervalMs = 100;   // 10Hz
+constexpr int kRespTimeoutMs  = 80;    // 300 → 80（超时×重试必须 < 周期）
+constexpr int kMaxAttempts    = 2;     // 3 → 2
+constexpr bool kLogEveryFrame = false;   // 高频采集时关掉
 
 // 把字节序列格式化成 "01 03 04 AA BB"，只用于日志
 QString hex(const QByteArray &d)
 {
     return QString::fromLatin1(d.toHex(' ').toUpper());
+}
+
+// 配置/协议层面的错误：重试一万次也是同样答案，属于"不可恢复"
+bool isFatalException(quint8 code)
+{
+    return code == 0x01     // 非法功能码：设备不支持
+           || code == 0x02     // 非法数据地址：点表配错
+           || code == 0x03;    // 非法数据值：写值超范围
 }
 
 } // namespace
@@ -205,7 +218,7 @@ void ModbusMaster::onFrameReceived(const QByteArray &frame)
         QStringList vals;
         for (quint16 v : r.values)
             vals << QString::number(v);
-
+    if (kLogEveryFrame)
         emit logMessage(QStringLiteral("#%1 成功 [%2] → 值 {%3}")
                             .arg(m_seq)
                             .arg(hex(frame))
@@ -217,6 +230,16 @@ void ModbusMaster::onFrameReceived(const QByteArray &frame)
     } else {
         ++m_exceptionCount;
         emit deviceException(r.exceptionCode, r.error);
+
+        if (isFatalException(r.exceptionCode)) {
+            // 不可恢复：问题在配置里，继续轮询只会刷日志、占总线
+            emit logMessage(QStringLiteral("异常码 0x%1 属于配置错误，重试无意义，停止轮询")
+                                .arg(QString::number(r.exceptionCode, 16).toUpper()
+                                         .rightJustified(2, QLatin1Char('0'))));
+            stopPolling();
+            // stopPolling() 内部会 emit logMessage 和 statsChanged
+        }
+        // 0x04 / 0x06 等可恢复的：只记一笔，下一轮照常
     }
 
     emit statsChanged(m_okCount, m_exceptionCount, m_timeoutCount);
@@ -245,6 +268,8 @@ void ModbusMaster::startPolling()
 
     onPollTick();               // 立刻发第一帧
     m_pollTimer->start();
+
+    emit pollingChanged(true);
 }
 
 void ModbusMaster::stopPolling()
@@ -264,6 +289,8 @@ void ModbusMaster::stopPolling()
     emit logMessage(QStringLiteral("已停止轮询：成功 %1，异常 %2，超时 %3")
                         .arg(m_okCount).arg(m_exceptionCount).arg(m_timeoutCount));
     emit statsChanged(m_okCount, m_exceptionCount, m_timeoutCount);
+
+    emit pollingChanged(false);
 }
 
 void ModbusMaster::onPollTick()
@@ -308,6 +335,7 @@ void ModbusMaster::sendPending()
     m_state = LinkState::Waiting;
     m_responseTimer->start();
 
+    if (kLogEveryFrame)
     emit logMessage(QStringLiteral("#%1 尝试 %2/%3 发送 %4")
                         .arg(m_seq)
                         .arg(m_attempt).arg(kMaxAttempts)

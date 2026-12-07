@@ -38,6 +38,8 @@ signals:
     void readingReady(int reg0, int reg1);      // 读到的寄存器；不足时传 -1
     void deviceException(int code, const QString &text);
     void statsChanged(quint64 ok, quint64 exceptions, quint64 timeouts);
+    void pollingChanged(bool on);
+    // void bytesSent(qint64 n);
 
 private slots:
     void onReadyRead();

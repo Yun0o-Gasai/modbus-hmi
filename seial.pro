@@ -8,6 +8,7 @@ CONFIG += c++17
 
 SOURCES += \
     crc16.cpp \
+    curvedialog.cpp \
     framparser.cpp \
     main.cpp \
     modbus.cpp \
@@ -16,6 +17,7 @@ SOURCES += \
 
 HEADERS += \
     crc16.h \
+    curvedialog.h \
     framparser.h \
     modbus.h \
     modbusmaster.h \
