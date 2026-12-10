@@ -1,4 +1,4 @@
-QT += widgets serialport charts
+QT += widgets serialport charts sql
 
 CONFIG += c++17
 
@@ -9,7 +9,10 @@ CONFIG += c++17
 SOURCES += \
     crc16.cpp \
     curvedialog.cpp \
+    datastore.cpp \
     framparser.cpp \
+    historydialog.cpp \
+    historymodel.cpp \
     main.cpp \
     modbus.cpp \
     modbusmaster.cpp \
@@ -18,7 +21,10 @@ SOURCES += \
 HEADERS += \
     crc16.h \
     curvedialog.h \
+    datastore.h \
     framparser.h \
+    historydialog.h \
+    historymodel.h \
     modbus.h \
     modbusmaster.h \
     widget.h

@@ -8,6 +8,8 @@
 #include "modbus.h"
 #include "modbusmaster.h"
 
+#include "historydialog.h"
+
 #include <QComboBox>
 #include <QDateTime>
 #include <QDebug>
@@ -17,6 +19,10 @@
 #include <QTextCursor>
 #include <QThread>
 #include <QTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QStandardPaths>
+#include <QElapsedTimer>
 
 namespace {
 
@@ -99,6 +105,23 @@ Widget::Widget(QWidget *parent)
     });
     m_chartTimer->start();
 
+    m_dbFlushTimer =new QTimer(this);
+    m_dbFlushTimer->setInterval(1000);
+    connect(m_dbFlushTimer,&QTimer::timeout,this,[this](){
+        const int n=m_store.flush();
+        if (n > 0)
+            qDebug() << "[DB] 刷盘" << n << "条,缓冲剩余" << m_store.bufferedCount();
+    });
+    m_dbFlushTimer->start();
+
+
+    // 数据库文件放在系统的应用数据目录，不跟 build 目录走（否则重新构建就没了）
+    const QString dbPath = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                           + QStringLiteral("/history.db");
+    qDebug() << "数据库位置: " << dbPath;
+    QDir().mkpath(QFileInfo(dbPath).absolutePath());   // 目录不存在就创建
+    m_store.open(dbPath);
+
     // ================= 通信线程 =================
     m_commThread = new QThread(this);
     m_master     = new ModbusMaster;      // 不设 parent，否则不能 move
@@ -159,6 +182,12 @@ Widget::~Widget()
         m_commThread->quit();
         m_commThread->wait(3000);
     }
+
+    // ★ 退出前把缓冲里剩下的刷掉，否则最后不到 1 秒的数据会丢
+    const int left = m_store.flush();
+    if (left > 0)
+        qDebug() << "[DB] 退出前刷盘" << left << "条";
+
     delete ui;
 }
 
@@ -303,6 +332,25 @@ void Widget::on_pollBt_clicked()
         emit requestStartPolling();
         ui->pollBt->setText(QStringLiteral("停止轮询"));
     }
+    qDebug() << "[DB] 当前总记录数：" << m_store.count();
+    // 【临时实验】测逐条插入的耗时
+    // QElapsedTimer t;
+    // t.start();
+    // const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // for (int i = 0; i < 1000; ++i)
+    //     m_store.addSample(now + i, 1, 25.0, 60.0);
+    // const qint64 cost = t.elapsed();
+    // qDebug() << "[DB] 逐条插入 1000 条：" << cost << "ms，平均" << (cost / 1000.0) << "ms/条";
+
+    // // 【对比实验】1000 条放进一个事务
+    // QElapsedTimer t2;
+    // t2.start();
+    // if (m_store.beginBatch()) {
+    //     for (int i = 0; i < 1000; ++i)
+    //         m_store.addSample(now + i, 1, 26.0, 61.0);
+    //     m_store.endBatch();
+    // }
+    // qDebug() << "[DB] 事务批量 1000 条：" << t2.elapsed() << "ms";
 }
 
 void Widget::on_curveBt_clicked()
@@ -336,6 +384,20 @@ void Widget::on_openBt_clicked()
                      static_cast<int>(comboEnum<QSerialPort::DataBits>(ui->dataCb)),
                      static_cast<int>(comboEnum<QSerialPort::StopBits>(ui->stopCb)),
                      static_cast<int>(comboEnum<QSerialPort::Parity>(ui->checkCb)));
+}
+
+
+
+void Widget::on_historyBt_clicked()
+{
+    if (m_historyDlg) {
+        m_historyDlg->show();
+        m_historyDlg->raise();
+        m_historyDlg->activateWindow();
+        return;
+    }
+    m_historyDlg = new HistoryDialog(&m_store, this);
+    m_historyDlg->show();
 }
 
 
@@ -445,6 +507,14 @@ void Widget::onReading(int reg0, int reg1)
     m_lastTemp  = temperature;
     m_lastHumi  = humidity;
     m_hasSample = true;
+
+    // m_store.addSample(QDateTime::currentMSecsSinceEpoch(), 1, temperature, humidity);
+    SampleRecord rec;
+    rec.tsMs=QDateTime::currentMSecsSinceEpoch();
+    rec.device=1;
+    rec.humi=humidity;
+    rec.temp=temperature;
+    m_store.push(rec);
 }
 
 void Widget::onDeviceException(int code, const QString &text)
@@ -717,6 +787,7 @@ bool Widget::runFrameParserSelfTest()
     }
     return allOk;
 }
+
 
 
 

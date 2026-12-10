@@ -2,6 +2,7 @@
 #define WIDGET_H
 
 #include "framparser.h"
+#include "datastore.h"
 
 #include <QWidget>
 #include <QSerialPortInfo>
@@ -19,6 +20,7 @@ QT_END_NAMESPACE
 class QThread;
 class ModbusMaster;
 class CurveDialog;
+class HistoryDialog;
 
 class Widget : public QWidget
 {
@@ -62,6 +64,8 @@ private slots:
 
     void on_curveBt_clicked();
 
+    void on_historyBt_clicked();
+
 private:
     Ui::Widget    *ui;
 
@@ -97,6 +101,12 @@ private:
     double  m_lastTemp   = 0.0;
     double  m_lastHumi   = 0.0;
     bool    m_hasSample  = false;
+
+    DataStore m_store;
+
+    QTimer *m_dbFlushTimer=nullptr;
+
+    QPointer<HistoryDialog> m_historyDlg;
 
 private:
     void updateSerial();            // 刷新串口列表

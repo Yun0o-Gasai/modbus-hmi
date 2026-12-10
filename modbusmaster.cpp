@@ -10,15 +10,15 @@ namespace {
 constexpr int kSlaveAddr      = 0x01;
 constexpr int kStartAddr      = 0x0000;
 constexpr int kRegCount       = 2;
-// constexpr int kMaxAttempts    = 3;
+constexpr int kMaxAttempts    = 3;
 // constexpr int kPollIntervalMs = 1000;
-// constexpr int kRespTimeoutMs  = 300;
+constexpr int kRespTimeoutMs  = 300;
 constexpr int kFrameTimeoutMs = 100;
 
 constexpr int kPollIntervalMs = 100;   // 10Hz
-constexpr int kRespTimeoutMs  = 80;    // 300 → 80（超时×重试必须 < 周期）
-constexpr int kMaxAttempts    = 2;     // 3 → 2
-constexpr bool kLogEveryFrame = false;   // 高频采集时关掉
+// constexpr int kRespTimeoutMs  = 80;    // 300 → 80（超时×重试必须 < 周期）
+// constexpr int kMaxAttempts    = 2;     // 3 → 2
+constexpr bool kLogEveryFrame = true;   // 高频采集 false
 
 // 把字节序列格式化成 "01 03 04 AA BB"，只用于日志
 QString hex(const QByteArray &d)
